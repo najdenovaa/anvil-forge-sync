@@ -17,6 +17,7 @@ import {
 import { extractAttachment } from "@/lib/attachment-extractor";
 import { motion, AnimatePresence } from "framer-motion";
 import { useI18n } from "./I18nContext";
+import { TelegramFormBuilder } from "./TelegramFormBuilder";
 import { useAnvlWorkspace } from "./AnvlWorkspaceContext";
 import { usePlatform } from "./PlatformContext";
 import { useAnvlShell } from "./AnvlAppShellContext";
@@ -1031,6 +1032,7 @@ export function LeftAIPanel() {
       </div>
 
       <ModelDropdown current={model} onChange={setModel} />
+      {platform === "telegram" && <TelegramFormBuilder model={model} />}
 
       <div ref={scrollRef} className="flex-1 space-y-3 overflow-y-auto px-4 py-4">
         {messages.map((m, i) => (
