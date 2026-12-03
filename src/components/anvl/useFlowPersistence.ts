@@ -92,7 +92,7 @@ export function useFlowPersistence({
   // Save mutation
   const saveMutation = useMutation({
     mutationFn: async (payload: FlowSavePayload) => {
-      const saved = await upsertFlow(payload);
+      const saved = await upsertFlow({ ...payload, title: payload.title ?? snapshot?.title });
       flowIdRef.current = saved.id;
 
       // Snapshot a version every VERSION_INTERVAL_MS

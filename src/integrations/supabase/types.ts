@@ -216,6 +216,7 @@ export type Database = {
           read_at: string | null
           source_node_id: string | null
           status: string
+          submission_key: string | null
           tg_chat_id: string
           tg_user_full_name: string | null
           tg_user_id: string | null
@@ -234,6 +235,7 @@ export type Database = {
           read_at?: string | null
           source_node_id?: string | null
           status?: string
+          submission_key?: string | null
           tg_chat_id: string
           tg_user_full_name?: string | null
           tg_user_id?: string | null
@@ -252,6 +254,7 @@ export type Database = {
           read_at?: string | null
           source_node_id?: string | null
           status?: string
+          submission_key?: string | null
           tg_chat_id?: string
           tg_user_full_name?: string | null
           tg_user_id?: string | null

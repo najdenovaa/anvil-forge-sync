@@ -267,6 +267,9 @@ function composeMessage(
       lines.push(tpl(p.prompt || "…"));
       stopKind = k;
       break;
+    } else if (k === "action.save_submission" && p.confirmationOnce === "true" && p.resultVariable) {
+      // Preview assumes successful storage. The real runtime tests exercise database outcomes.
+      tplCtx = { ...tplCtx, var: { ...tplCtx.var, [p.resultVariable]: "saved" } };
     } else if (k === "action.set_var") {
       // Silent — variables tracked in advance(); just walk through visually.
     } else if (k && TRIGGER_KINDS.includes(k)) {
@@ -510,8 +513,12 @@ export function BotSimulatorProvider({ children }: { children: ReactNode }) {
         cursor = next ? nodes.find((n) => n.id === next.target) : undefined;
       }
       if (!cursor) return;
-      const target = resolveTarget(cursor.id, btn, edges);
+      const callback = nodes.find((node) =>
+        node.data?.kind === "trigger.callback" && node.data?.params?.data === btn.action,
+      );
+      const target = resolveTarget(cursor.id, btn, edges) ?? callback?.id;
       if (!target) return;
+      if (callback?.id === target && callback.data?.params?.resetForm === "true") setVariables({});
       // Find the edge id we just traversed for canvas glow.
       const outgoing = edges.filter((e) => e.source === cursor!.id);
       const edge =
@@ -525,6 +532,15 @@ export function BotSimulatorProvider({ children }: { children: ReactNode }) {
   const submitInput = useCallback(
     (text: string) => {
       if (!activeNodeId) return;
+      const command = nodes.find((node) =>
+        node.data?.kind === "trigger.command" && node.data?.params?.resetForm === "true" &&
+        node.data.params.command === text.trim(),
+      );
+      if (command) {
+        setVariables({});
+        jumpTo(command.id);
+        return;
+      }
       setLastInputText(text);
       const inputNodeId = composed?.effectiveKind === "action.input"
         ? composed.effectiveNodeId
