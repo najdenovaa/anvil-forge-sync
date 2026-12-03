@@ -9,6 +9,8 @@
 // The Anthropic format is contained inside this file via the converters
 // and the upstream stream parser below.
 
+import { analyzeTelegramForm } from "./form-analysis.ts";
+
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
@@ -1340,6 +1342,7 @@ Deno.serve(async (req: Request) => {
       canvasSnapshot?: { nodes?: unknown[]; edges?: unknown[]; variables?: unknown[] } | null;
       /** When true, skip tool definitions and ask for a short text-only summary
        *  of what was just built. Used for the auto follow-up call. */
+      formAnalysis?: { lang?: "ru" | "en"; sources?: { name: string; text: string }[] };
       summaryOnly?: boolean;
       /** Lines describing what tools were just executed (for summaryOnly). */
       executedSteps?: string[];
@@ -1355,6 +1358,36 @@ Deno.serve(async (req: Request) => {
       summaryOnly = false,
       executedSteps = [],
     } = body;
+
+    if (body.formAnalysis) {
+      const { sources, lang = "ru" } = body.formAnalysis;
+      const auth = req.headers.get("Authorization");
+      if (!auth?.startsWith("Bearer ")) return json({ error: "Authentication required" }, 401);
+      const projectUrl = Deno.env.get("SUPABASE_URL");
+      const anonKey = Deno.env.get("SUPABASE_ANON_KEY");
+      if (!projectUrl || !anonKey) return json({ error: "Authentication unavailable" }, 503);
+      const user = await fetch(`${projectUrl}/auth/v1/user`, {
+        headers: { Authorization: auth, apikey: anonKey },
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!user.ok) return json({ error: "Authentication required" }, 401);
+
+      if (!Array.isArray(sources) || sources.length === 0 || sources.length > 20 ||
+          sources.some((source) => typeof source?.name !== "string" || source.name.length > 500 ||
+            typeof source.text !== "string" || !source.text.trim()) ||
+          sources.reduce((total, source) => total + source.text.length, 0) > 85_000) {
+        return json({ error: "Invalid or oversized sources" }, 400);
+      }
+      const resolved = resolveModel(typeof model === "string" ? model : undefined);
+      const key = Deno.env.get(resolved.provider === "anthropic" ? "ANTHROPIC_API_KEY" : "GOOGLE_API_KEY");
+      if (!key) return json({ error: "Selected model is unavailable" }, 503);
+      try {
+        return json(await analyzeTelegramForm(sources, lang === "en" ? "en" : "ru", resolved, key));
+      } catch (error) {
+        console.error("[form-analysis]", error instanceof Error ? error.message : "Analysis failed");
+        return json({ error: "Could not prepare a verified brief" }, 502);
+      }
+    }
 
     if (!Array.isArray(messages) || messages.length === 0) {
       return json({ error: "messages array required" }, 400);
