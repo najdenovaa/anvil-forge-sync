@@ -56,6 +56,7 @@ interface Bot {
   webhook_secret: string;
   status: string;
   bot_username?: string | null;
+  owner_tg_user_id?: string | null;
 }
 interface Flow { id: string; slug?: string; nodes: FlowNode[]; edges: FlowEdge[] }
 
@@ -210,6 +211,7 @@ interface RunCtx {
   userVarsDirty: boolean;
   user: Record<string, unknown>;
   text: string;
+  callbackMessageId?: string;
   pendingKeyboard?: OutgoingKeyboard;
   /** Labels of the last reply keyboard shown to this user (persisted across turns). */
   replyKeyboardLabels: string[];
@@ -412,7 +414,12 @@ async function runNode(ctx: RunCtx, node: FlowNode): Promise<string | null | "PA
       if (adj?.kb?.reply) {
         ctx.nextReplyKeyboardLabels = adj.kb.reply.map((b) => b.label);
       }
-      await sendAndLog("sendMessage", { chat_id: ctx.chatId, text, reply_markup });
+      const sent = await sendAndLog("sendMessage", { chat_id: ctx.chatId, text, reply_markup });
+      if (params.bindFormConfirmation === "true") {
+        const messageId = sent?.ok ? sent.result?.message_id : null;
+        delete ctx.variables.__form_confirmation_message;
+        if (messageId != null) ctx.variables.__form_confirmation_message = String(messageId);
+      }
       // If we attached a keyboard via lookahead, this turn ends here —
       // the user must tap a button (handled by trigger.callback / synthetic
       // callback for reply keyboards) to advance the flow.
@@ -562,6 +569,10 @@ async function runNode(ctx: RunCtx, node: FlowNode): Promise<string | null | "PA
       const kind = String(params.kind ?? "lead").trim() || "lead";
       const fieldsRaw = String(params.fields ?? "").trim();
       const payload: Record<string, string> = {};
+      const resultVariable = String(params.resultVariable ?? "").trim();
+      const confirmationOnce = params.confirmationOnce === "true";
+      if (resultVariable) ctx.variables[resultVariable] = "error";
+      if (confirmationOnce && !ctx.callbackMessageId) return goNext();
       if (fieldsRaw) {
         for (const line of fieldsRaw.split(/\r?\n/)) {
           const idx = line.indexOf("=");
@@ -577,7 +588,7 @@ async function runNode(ctx: RunCtx, node: FlowNode): Promise<string | null | "PA
       try {
         const { data: flowRow } = await db()
           .from("flows").select("owner_id").eq("id", ctx.bot.flow_id).maybeSingle();
-        const { error } = await db().from("bot_submissions").insert({
+        const row = {
           bot_id: ctx.bot.id,
           flow_id: ctx.bot.flow_id,
           owner_id: flowRow?.owner_id ?? null,
@@ -590,10 +601,21 @@ async function runNode(ctx: RunCtx, node: FlowNode): Promise<string | null | "PA
           status: "new",
           payload: payload as never,
           source_node_id: node.id,
-        });
+        };
+        const submissions = db().from("bot_submissions");
+        const result = confirmationOnce
+          ? await submissions.upsert(
+              { ...row, submission_key: `${ctx.chatId}:${ctx.callbackMessageId}` },
+              { onConflict: "bot_id,submission_key", ignoreDuplicates: true },
+            ).select("id")
+          : await submissions.insert(row);
+        const { error } = result;
         if (error) {
           await logEvent(ctx.bot.id, ctx.chatId, "submission.error", node.id, { err: error.message });
+        } else if (confirmationOnce && !result.data?.length) {
+          if (resultVariable) ctx.variables[resultVariable] = "duplicate";
         } else {
+          if (resultVariable) ctx.variables[resultVariable] = "saved";
           await logEvent(ctx.bot.id, ctx.chatId, "submission.saved", node.id, { kind, keys: Object.keys(payload) });
         }
       } catch (err) {
@@ -611,8 +633,11 @@ async function runNode(ctx: RunCtx, node: FlowNode): Promise<string | null | "PA
       try {
         const { data: admins } = await db()
           .from("bot_admin_chats").select("tg_chat_id").eq("bot_id", ctx.bot.id);
-        const targets = (admins ?? []).map((a) => String(a.tg_chat_id)).filter(Boolean);
-        if (targets.length === 0) {
+        const targets = new Set((admins ?? []).map((a) => String(a.tg_chat_id)).filter(Boolean));
+        if (params.includeOwner === "true" && ctx.bot.owner_tg_user_id) {
+          targets.add(String(ctx.bot.owner_tg_user_id));
+        }
+        if (targets.size === 0) {
           await logEvent(ctx.bot.id, ctx.chatId, "notify_admin.no_targets", node.id, {});
         }
         for (const chat_id of targets) {
@@ -621,7 +646,7 @@ async function runNode(ctx: RunCtx, node: FlowNode): Promise<string | null | "PA
           await tgCall(ctx.token, "sendMessage", body);
         }
         await logEvent(ctx.bot.id, ctx.chatId, "notify_admin.sent", node.id, {
-          target_count: targets.length,
+          target_count: targets.size,
         });
       } catch (err) {
         await logEvent(ctx.bot.id, ctx.chatId, "notify_admin.error", node.id, { err: String(err) });
@@ -869,6 +894,7 @@ async function handleTelegram(botId: string, secret: string | null, update: any)
       username: fromUser.username,
     },
     text: effectiveText,
+    callbackMessageId: callback?.message?.message_id == null ? undefined : String(callback.message.message_id),
     replyKeyboardLabels,
     nextReplyKeyboardLabels: replyKeyboardLabels, // carry forward unless overwritten
     visitedInputs: new Set<string>(),
@@ -881,6 +907,22 @@ async function handleTelegram(botId: string, secret: string | null, update: any)
   let startId: string | undefined;
   const trig = pickTrigger(flow, effectiveUpdate);
   if (trig) {
+    const triggerParams = trig.data?.params;
+    const isFormConfirmation = triggerParams?.requireFormConfirmation === "true";
+    if (callback?.id && (isFormConfirmation || triggerParams?.resetForm === "true")) {
+      // A failure to dismiss Telegram's button spinner must not prevent processing.
+      await tgCall(ctx.token, "answerCallbackQuery", { callback_query_id: callback.id }).catch(() => undefined);
+    }
+    if (isFormConfirmation &&
+        (!ctx.callbackMessageId || ctx.callbackMessageId !== ctx.variables.__form_confirmation_message)) {
+      return new Response("ok", { status: 200 });
+    }
+    if (triggerParams?.resetForm === "true") {
+      delete ctx.variables.__form_confirmation_message;
+      for (const key of Object.keys(ctx.variables)) {
+        if (key.startsWith("__awaiting_") || key.startsWith("form_field_")) delete ctx.variables[key];
+      }
+    }
     startId = trig.id;
     // If we matched a webapp_data trigger, populate ctx.webapp so message.text
     // nodes downstream can use {webapp.total}, {webapp.items_summary}, etc.
